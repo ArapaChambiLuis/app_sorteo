@@ -1,0 +1,295 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  App de sorteo (app-sorte): registro por QR de asistentes y sorteo aleatorio.
+  S3 + CloudFront (front), API Gateway HTTP + Lambda (API) y DynamoDB (datos).
+  Todo vive en este stack: al borrarlo se eliminan todos los recursos.
+
+Parameters:
+  AdminKey:
+    Type: String
+    NoEcho: true
+    MinLength: 8
+    Description: Clave para entrar a la pantalla de sorteo (minimo 8 caracteres).
+  AppTag:
+    Type: String
+    Default: app-sorte
+    Description: Valor del tag "app" que se pone a cada recurso.
+
+Resources:
+  # ---------------------------------------------------------------- Datos
+  ParticipantsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      Tags:
+        - Key: app
+          Value: !Ref AppTag
+
+  # ---------------------------------------------------------------- API
+  ApiLogGroup:
+    # Se crea aqui (y no automaticamente por Lambda) para que se borre con el stack.
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-api
+      RetentionInDays: 7
+      Tags:
+        - Key: app
+          Value: !Ref AppTag
+
+  ApiRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: app-sorte-api
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:Scan
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                Resource: !GetAtt ParticipantsTable.Arn
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub ${ApiLogGroup.Arn}:*
+      Tags:
+        - Key: app
+          Value: !Ref AppTag
+
+  ApiFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: ApiLogGroup
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-api
+      Runtime: nodejs22.x
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 15
+      Role: !GetAtt ApiRole.Arn
+      Environment:
+        Variables:
+          TABLE: !Ref ParticipantsTable
+          ADMIN_KEY: !Ref AdminKey
+      Tags:
+        - Key: app
+          Value: !Ref AppTag
+      Code:
+        # BEGIN LAMBDA (tests/api.test.mjs extrae este bloque para probarlo)
+        ZipFile: |
+          const{DynamoDBClient}=require('@aws-sdk/client-dynamodb');
+          const{DynamoDBDocumentClient,PutCommand,ScanCommand,UpdateCommand,DeleteCommand}=require('@aws-sdk/lib-dynamodb');
+          const{randomInt,timingSafeEqual,createHash}=require('crypto');
+          const db=DynamoDBDocumentClient.from(new DynamoDBClient({}));
+          const T=process.env.TABLE;
+          const H=s=>createHash('sha256').update(String(s)).digest();
+          const res=(s,b)=>({statusCode:s,headers:{'content-type':'application/json','cache-control':'no-store'},body:JSON.stringify(b)});
+          const clean=v=>String(v||'').trim().replace(/\s+/g,' ').slice(0,60);
+          const norm=s=>s.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g,'');
+          async function all(){let it=[],k;do{const o=await db.send(new ScanCommand({TableName:T,ExclusiveStartKey:k}));it.push(...(o.Items||[]));k=o.LastEvaluatedKey}while(k);return it}
+          exports.handler=async e=>{
+            const rk=e.routeKey;
+            try{
+              if(rk==='POST /api/registro'){
+                let b={};try{b=JSON.parse(e.isBase64Encoded?Buffer.from(e.body||'','base64').toString():e.body||'{}')}catch(_){}
+                const n=clean(b.nombre),a=clean(b.apellidos);
+                if(n.length<2||a.length<2)return res(400,{error:'Ingresa tu nombre y tus apellidos.'});
+                try{await db.send(new PutCommand({TableName:T,Item:{id:norm(n+' '+a),nombre:n,apellidos:a,creado:new Date().toISOString()},ConditionExpression:'attribute_not_exists(id)'}))}
+                catch(x){if(x.name==='ConditionalCheckFailedException')return res(409,{error:'Ya estabas registrado. ¡Suerte en el sorteo!'});throw x}
+                return res(201,{ok:true,nombre:n});
+              }
+              const key=(e.headers||{})['x-admin-key']||'';
+              if(!timingSafeEqual(H(key),H(process.env.ADMIN_KEY)))return res(401,{error:'Clave de administrador incorrecta.'});
+              if(rk==='GET /api/admin/participantes'){
+                const it=await all();it.sort((x,y)=>x.creado<y.creado?-1:1);
+                return res(200,{participantes:it});
+              }
+              if(rk==='POST /api/admin/sorteo'){
+                const p=(await all()).filter(i=>!i.ganador);
+                if(!p.length)return res(404,{error:'No quedan participantes sin premio.'});
+                const w=p[randomInt(p.length)];w.ganador=new Date().toISOString();
+                await db.send(new UpdateCommand({TableName:T,Key:{id:w.id},UpdateExpression:'SET ganador=:g',ExpressionAttributeValues:{':g':w.ganador}}));
+                return res(200,{ganador:w,restantes:p.length-1});
+              }
+              if(rk==='DELETE /api/admin/participantes'){
+                for(const i of await all())await db.send(new DeleteCommand({TableName:T,Key:{id:i.id}}));
+                return res(200,{ok:true});
+              }
+              return res(404,{error:'Ruta no encontrada.'});
+            }catch(x){console.error(x);return res(500,{error:'Error interno, intenta de nuevo.'})}
+          };
+        # END LAMBDA
+
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub ${AWS::StackName}-api
+      ProtocolType: HTTP
+      Tags:
+        app: !Ref AppTag
+
+  HttpApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref HttpApi
+      StageName: $default
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 50
+        ThrottlingRateLimit: 25
+      Tags:
+        app: !Ref AppTag
+
+  HttpApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt ApiFunction.Arn
+      PayloadFormatVersion: "2.0"
+
+  RouteRegistro:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/registro
+      Target: !Sub integrations/${HttpApiIntegration}
+
+  RouteParticipantes:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: GET /api/admin/participantes
+      Target: !Sub integrations/${HttpApiIntegration}
+
+  RouteSorteo:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/admin/sorteo
+      Target: !Sub integrations/${HttpApiIntegration}
+
+  RouteReiniciar:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: DELETE /api/admin/participantes
+      Target: !Sub integrations/${HttpApiIntegration}
+
+  ApiInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ApiFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*
+
+  # ---------------------------------------------------------------- Front
+  SiteBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      Tags:
+        - Key: app
+          Value: !Ref AppTag
+
+  SiteOac:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub ${AWS::StackName}-oac
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Comment: !Sub ${AWS::StackName} (app-sorte)
+        Enabled: true
+        HttpVersion: http2and3
+        PriceClass: PriceClass_100
+        DefaultRootObject: index.html
+        Origins:
+          - Id: site
+            DomainName: !GetAtt SiteBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt SiteOac.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ""
+          - Id: api
+            DomainName: !Sub ${HttpApi}.execute-api.${AWS::Region}.amazonaws.com
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+        DefaultCacheBehavior:
+          TargetOriginId: site
+          ViewerProtocolPolicy: redirect-to-https
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6 # Managed-CachingOptimized
+        CacheBehaviors:
+          - PathPattern: /api/*
+            TargetOriginId: api
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+            CachedMethods: [GET, HEAD]
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad # Managed-CachingDisabled
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac # Managed-AllViewerExceptHostHeader
+      Tags:
+        - Key: app
+          Value: !Ref AppTag
+
+  SiteBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SiteBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: cloudfront.amazonaws.com }
+            Action: s3:GetObject
+            Resource: !Sub ${SiteBucket.Arn}/*
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}
+
+Outputs:
+  Url:
+    Description: URL publica (es la que va en el QR de registro)
+    Value: !Sub https://${Distribution.DomainName}/
+  SorteoUrl:
+    Description: Pantalla del sorteo (pide la clave de administrador)
+    Value: !Sub https://${Distribution.DomainName}/sorteo.html
+  BucketName:
+    Value: !Ref SiteBucket
+  DistributionId:
+    Value: !Ref Distribution

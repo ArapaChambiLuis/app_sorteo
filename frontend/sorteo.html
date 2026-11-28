@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>Sorteo</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="vendor/qrcode.js"></script>
+</head>
+<body>
+  <main class="wide">
+    <h1>🎁 Sorteo</h1>
+    <p class="sub">Escanea el QR para participar.</p>
+
+    <!-- Acceso -->
+    <form id="login" class="card" style="max-width:420px">
+      <label for="key">Clave de administrador</label>
+      <input id="key" type="password" autocomplete="current-password" required>
+      <button class="block" type="submit">Entrar</button>
+      <div class="msg err" id="loginMsg"></div>
+    </form>
+
+    <div id="app" class="hidden">
+      <div class="toolbar">
+        <span class="count">Participantes: <b id="total">0</b> · Sin premio: <b id="disponibles">0</b></span>
+        <span class="spacer"></span>
+        <button class="ghost" id="btnQr">Mostrar QR</button>
+        <button class="ghost" id="btnCsv">Exportar CSV</button>
+        <button class="danger" id="btnReset">Borrar todo</button>
+      </div>
+
+      <div class="card stage">
+        <p class="name-display" id="display">¿Quién ganará?</p>
+        <button id="btnSortear">Sortear</button>
+        <div class="msg" id="msg"></div>
+      </div>
+
+      <div class="grid">
+        <div class="card">
+          <h3 style="margin-top:0">🏆 Ganadores</h3>
+          <ul class="list" id="ganadores"></ul>
+        </div>
+        <div class="card">
+          <h3 style="margin-top:0">👥 Registrados</h3>
+          <ul class="list" id="lista"></ul>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <dialog id="qrDialog">
+    <div class="center">
+      <h2 style="margin-top:0">Escanea para participar</h2>
+      <div class="qr-wrap"><canvas id="qrCanvas"></canvas></div>
+      <p class="url" id="qrUrl"></p>
+      <button id="btnQrDownload">Descargar PNG</button>
+      <button class="ghost" id="btnQrClose">Cerrar</button>
+    </div>
+  </dialog>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const REG_URL = location.origin + '/';
+    let adminKey = '';
+    let participantes = [];
+    let sorteando = false;
+
+    try { adminKey = sessionStorage.getItem('sorteo-key') || ''; } catch (_) {}
+
+    async function api(method, path) {
+      const r = await fetch('/api/admin/' + path, { method, headers: { 'x-admin-key': adminKey } });
+      const data = await r.json().catch(() => ({}));
+      if (r.status === 401) { logout(); throw new Error(data.error || 'Clave incorrecta.'); }
+      if (!r.ok) throw new Error(data.error || 'Error ' + r.status);
+      return data;
+    }
+
+    function logout() {
+      try { sessionStorage.removeItem('sorteo-key'); } catch (_) {}
+      $('app').classList.add('hidden');
+      $('login').classList.remove('hidden');
+    }
+
+    const hora = (iso) => new Date(iso).toLocaleTimeString('es', { hour: '2-digit', minute: '2-digit' });
+    const full = (p) => `${p.nombre} ${p.apellidos}`;
+
+    function li(text, time) {
+      const el = document.createElement('li');
+      const a = document.createElement('span'); a.textContent = text;
+      const b = document.createElement('span'); b.className = 't'; b.textContent = time;
+      el.append(a, b);
+      return el;
+    }
+
+    function render() {
+      const ganadores = participantes.filter((p) => p.ganador).sort((a, b) => (a.ganador < b.ganador ? -1 : 1));
+      $('total').textContent = participantes.length;
+      $('disponibles').textContent = participantes.length - ganadores.length;
+      $('lista').replaceChildren(...[...participantes].reverse().map((p) => li(full(p), hora(p.creado))));
+      $('ganadores').replaceChildren(...ganadores.map((p, i) => li(`${i + 1}. ${full(p)}`, hora(p.ganador))));
+    }
+
+    async function refresh() {
+      if (!adminKey || sorteando) return;
+      try { participantes = (await api('GET', 'participantes')).participantes; render(); } catch (e) { $('msg').textContent = e.message; }
+    }
+
+    async function enter() {
+      $('loginMsg').textContent = '';
+      try {
+        participantes = (await api('GET', 'participantes')).participantes;
+        try { sessionStorage.setItem('sorteo-key', adminKey); } catch (_) {}
+        $('login').classList.add('hidden');
+        $('app').classList.remove('hidden');
+        render();
+      } catch (e) { $('loginMsg').textContent = e.message; }
+    }
+
+    $('login').addEventListener('submit', (ev) => { ev.preventDefault(); adminKey = $('key').value; enter(); });
+    if (adminKey) enter();
+    setInterval(refresh, 5000);
+
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    $('btnSortear').addEventListener('click', async () => {
+      const pool = participantes.filter((p) => !p.ganador);
+      const msg = $('msg'); msg.textContent = ''; msg.className = 'msg';
+      if (!pool.length) { msg.textContent = 'No quedan participantes sin premio.'; msg.classList.add('err'); return; }
+      sorteando = true;
+      $('btnSortear').disabled = true;
+      const d = $('display');
+      d.classList.remove('winner');
+      try {
+        const pedido = api('POST', 'sorteo'); // el ganador lo elige el servidor
+        // Animación: nombres al azar que se van frenando.
+        for (let delay = 40; delay < 320; delay *= 1.12) {
+          d.textContent = full(pool[Math.floor(Math.random() * pool.length)]);
+          await sleep(delay);
+        }
+        const { ganador } = await pedido;
+        d.textContent = full(ganador);
+        d.classList.add('winner');
+        const i = participantes.findIndex((p) => p.id === ganador.id);
+        if (i >= 0) participantes[i] = ganador;
+        render();
+      } catch (e) {
+        d.textContent = '¿Quién ganará?';
+        msg.textContent = e.message; msg.classList.add('err');
+      } finally {
+        sorteando = false;
+        $('btnSortear').disabled = false;
+      }
+    });
+
+    $('btnReset').addEventListener('click', async () => {
+      if (!confirm('¿Borrar a todos los participantes y ganadores? No se puede deshacer.')) return;
+      try { await api('DELETE', 'participantes'); participantes = []; $('display').textContent = '¿Quién ganará?'; render(); }
+      catch (e) { $('msg').textContent = e.message; }
+    });
+
+    $('btnCsv').addEventListener('click', () => {
+      const esc = (v) => `"${String(v || '').replace(/"/g, '""')}"`;
+      const rows = [['nombres', 'apellidos', 'registrado', 'ganador'], ...participantes.map((p) => [p.nombre, p.apellidos, p.creado, p.ganador || ''])];
+      const blob = new Blob(['﻿' + rows.map((r) => r.map(esc).join(',')).join('\n')], { type: 'text/csv' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob); a.download = 'participantes.csv'; a.click();
+    });
+
+    // QR del registro, generado en el navegador.
+    function drawQr() {
+      const qr = qrcode(0, 'M');
+      qr.addData(REG_URL);
+      qr.make();
+      const n = qr.getModuleCount(), cell = 12, margin = 4 * cell, size = n * cell + margin * 2;
+      const c = $('qrCanvas'); c.width = c.height = size;
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, size, size);
+      ctx.fillStyle = '#000';
+      for (let r = 0; r < n; r++) for (let k = 0; k < n; k++) if (qr.isDark(r, k)) ctx.fillRect(margin + k * cell, margin + r * cell, cell, cell);
+      $('qrUrl').textContent = REG_URL;
+    }
+    $('btnQr').addEventListener('click', () => { drawQr(); $('qrDialog').showModal(); });
+    $('btnQrClose').addEventListener('click', () => $('qrDialog').close());
+    $('btnQrDownload').addEventListener('click', () => {
+      const a = document.createElement('a');
+      a.href = $('qrCanvas').toDataURL('image/png'); a.download = 'qr-registro.png'; a.click();
+    });
+  </script>
+</body>
+</html>

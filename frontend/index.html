@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Registro para el sorteo</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main>
+    <h1>🎁 Sorteo de la charla</h1>
+    <p class="sub">Déjanos tu nombre para participar.</p>
+
+    <form id="form" class="card" novalidate>
+      <label for="nombre">Nombres</label>
+      <input id="nombre" name="nombre" autocomplete="given-name" maxlength="60" required>
+      <label for="apellidos">Apellidos</label>
+      <input id="apellidos" name="apellidos" autocomplete="family-name" maxlength="60" required>
+      <button class="block" type="submit" id="btn">Participar</button>
+      <div class="msg" id="msg" role="status"></div>
+    </form>
+
+    <div id="done" class="card center hidden">
+      <div class="big-emoji">🎉</div>
+      <h2 id="doneTitle">¡Listo!</h2>
+      <p id="doneText">Ya estás participando. Mantente atento al sorteo.</p>
+    </div>
+  </main>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const KEY = 'sorteo-registrado';
+
+    function showDone(nombre, texto) {
+      $('form').classList.add('hidden');
+      $('done').classList.remove('hidden');
+      $('doneTitle').textContent = nombre ? `¡Listo, ${nombre}!` : '¡Listo!';
+      if (texto) $('doneText').textContent = texto;
+    }
+
+    try {
+      const prev = localStorage.getItem(KEY);
+      if (prev) showDone(prev, 'Ya te registraste desde este dispositivo. ¡Suerte!');
+    } catch (_) {}
+
+    $('form').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const nombre = $('nombre').value.trim();
+      const apellidos = $('apellidos').value.trim();
+      const msg = $('msg');
+      msg.className = 'msg';
+      if (nombre.length < 2 || apellidos.length < 2) {
+        msg.textContent = 'Ingresa tu nombre y tus apellidos.';
+        msg.classList.add('err');
+        return;
+      }
+      $('btn').disabled = true;
+      msg.textContent = 'Enviando...';
+      try {
+        const r = await fetch('/api/registro', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ nombre, apellidos }),
+        });
+        const data = await r.json().catch(() => ({}));
+        if (r.ok || r.status === 409) {
+          try { localStorage.setItem(KEY, nombre); } catch (_) {}
+          showDone(nombre, r.status === 409 ? data.error : null);
+          return;
+        }
+        throw new Error(data.error || 'No se pudo registrar.');
+      } catch (e) {
+        msg.textContent = e.message || 'Error de conexión. Intenta de nuevo.';
+        msg.classList.add('err');
+      } finally {
+        $('btn').disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>

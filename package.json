@@ -1,0 +1,11 @@
+{
+  "name": "app-sorteo",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node dev/server.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "deploy": "bash scripts/deploy.sh",
+    "destroy": "bash scripts/destroy.sh"
+  }
+}
